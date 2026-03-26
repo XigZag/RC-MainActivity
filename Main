@@ -1,0 +1,457 @@
+package com.example.myrc
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothGatt
+import android.bluetooth.BluetoothGattCallback
+import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothGattDescriptor
+import android.bluetooth.BluetoothGattService
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothStatusCodes
+import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanFilter
+import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
+import android.content.pm.PackageManager
+import android.os.Bundle
+import android.os.ParcelUuid
+import android.view.MotionEvent
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInteropFilter
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.myrc.ui.theme.MyRCTheme
+import java.nio.charset.StandardCharsets
+import java.util.UUID
+
+class MainActivity : ComponentActivity() {
+
+    private val hm10ServiceUuid = UUID.fromString("0000FFE0-0000-1000-8000-00805F9B34FB")
+    private val hm10CharUuid = UUID.fromString("0000FFE1-0000-1000-8000-00805F9B34FB")
+    private val cccdUuid = UUID.fromString("00002902-0000-1000-8000-00805F9B34FB")
+    private val targetName = "HMSoft"
+
+    private val btManager by lazy { getSystemService(BLUETOOTH_SERVICE) as BluetoothManager }
+    private val btAdapter: BluetoothAdapter? by lazy { btManager.adapter }
+    private val scanner by lazy { btAdapter?.bluetoothLeScanner }
+
+    private var gatt: BluetoothGatt? = null
+    private var txChar: BluetoothGattCharacteristic? = null
+
+    private var statusText by mutableStateOf("Not connected")
+
+    // Telemetry State
+    private var rpm by mutableStateOf("0.0")
+    private var speed by mutableStateOf("0.000")
+    private var distance by mutableStateOf("0.000")
+    private var frontDistance by mutableStateOf("0.0")
+    private var motion by mutableStateOf("S")
+    private var obstacle by mutableStateOf("NO")
+
+    // Speed State
+    private var currentSpeed by mutableFloatStateOf(200f)
+
+    private var rxBuffer = ""
+
+    private val permLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { perms ->
+            val ok = perms.values.all { it }
+            statusText = if (ok) "Permissions OK. Tap CONNECT." else "Permissions denied."
+        }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        setContent {
+            MyRCTheme {
+                SimpleControllerScreen(
+                    status = statusText,
+                    rpm = rpm,
+                    speed = speed,
+                    distance = distance,
+                    frontDistance = frontDistance,
+                    motion = motion,
+                    obstacle = obstacle,
+                    currentSpeed = currentSpeed,
+                    onSpeedChange = { 
+                        currentSpeed = it
+                        send("V${it.toInt()}\n")
+                    },
+                    onConnect = { ensurePermsThenScan() },
+                    onSend = { send(it) }
+                )
+            }
+        }
+    }
+
+    private fun ensurePermsThenScan() {
+        val needed = arrayOf(
+            Manifest.permission.BLUETOOTH_SCAN,
+            Manifest.permission.BLUETOOTH_CONNECT
+        )
+
+        val missing = needed.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isNotEmpty()) {
+            permLauncher.launch(missing.toTypedArray())
+            return
+        }
+
+        startScan()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startScan() {
+        val s = scanner ?: run {
+            statusText = "BLE scanner not available"
+            return
+        }
+
+        statusText = "Scanning for $targetName..."
+
+        val filters = listOf(
+            ScanFilter.Builder().setDeviceName(targetName).build(),
+            ScanFilter.Builder().setServiceUuid(ParcelUuid(hm10ServiceUuid)).build()
+        )
+
+        val settings = ScanSettings.Builder()
+            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+            .build()
+
+        s.startScan(filters, settings, scanCb)
+
+        window.decorView.postDelayed({
+            try {
+                s.stopScan(scanCb)
+            } catch (_: Exception) {
+            }
+
+            if (gatt == null && statusText.startsWith("Scanning")) {
+                statusText = "Scan timeout. Tap CONNECT to try again."
+            }
+        }, 10000)
+    }
+
+    private val scanCb = object : ScanCallback() {
+        @SuppressLint("MissingPermission")
+        override fun onScanResult(callbackType: Int, result: ScanResult) {
+            val dev = result.device
+            val name = dev.name ?: result.scanRecord?.deviceName ?: return
+            if (!name.contains(targetName, ignoreCase = true)) return
+
+            try {
+                scanner?.stopScan(this)
+            } catch (_: Exception) {
+            }
+
+            statusText = "Found $name. Connecting..."
+            connect(dev)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun connect(device: BluetoothDevice) {
+        gatt?.close()
+        gatt = null
+        txChar = null
+        gatt = device.connectGatt(this, false, gattCb, BluetoothDevice.TRANSPORT_LE)
+    }
+
+    private val gattCb = object : BluetoothGattCallback() {
+        @SuppressLint("MissingPermission")
+        override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+            runOnUiThread {
+                if (newState == BluetoothProfile.STATE_CONNECTED) {
+                    statusText = "Connected. Discovering services..."
+                    g.discoverServices()
+                } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    statusText = "Disconnected."
+                    txChar = null
+                    g.close()
+                    if (gatt == g) gatt = null
+                }
+            }
+        }
+
+        @SuppressLint("MissingPermission")
+        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+            val service: BluetoothGattService? = g.getService(hm10ServiceUuid)
+            val ch = service?.getCharacteristic(hm10CharUuid)
+            txChar = ch
+
+            if (ch != null) {
+                // Enable notifications for receiving telemetry
+                g.setCharacteristicNotification(ch, true)
+                val descriptor = ch.getDescriptor(cccdUuid)
+                if (descriptor != null) {
+                    g.writeDescriptor(descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                }
+            }
+
+            runOnUiThread {
+                statusText = if (ch != null) {
+                    "Ready! Control your car."
+                } else {
+                    "Connected, but FFE0/FFE1 not found."
+                }
+            }
+        }
+
+        override fun onCharacteristicChanged(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            value: ByteArray
+        ) {
+            val incoming = String(value, StandardCharsets.UTF_8)
+            rxBuffer += incoming
+            if (rxBuffer.contains("\n")) {
+                val lines = rxBuffer.split("\n")
+                // Process all completed lines
+                for (i in 0 until lines.size - 1) {
+                    processTelemetryLine(lines[i])
+                }
+                rxBuffer = lines.last()
+            }
+        }
+    }
+
+    private fun processTelemetryLine(line: String) {
+        try {
+            if (line.contains("Total RPM:")) {
+                rpm = line.substringAfter("Total RPM: ").substringBefore(" |")
+            }
+            if (line.contains("Total Speed (m/s):")) {
+                speed = line.substringAfter("Total Speed (m/s): ").substringBefore(" |")
+            }
+            if (line.contains("Total Distance (m):")) {
+                distance = line.substringAfter("Total Distance (m): ").substringBefore(" |")
+            }
+            if (line.contains("Front Distance (cm):")) {
+                frontDistance = line.substringAfter("Front Distance (cm): ").substringBefore(" |")
+            }
+            if (line.contains("Motion:")) {
+                motion = line.substringAfter("Motion: ").substringBefore(" |").trim()
+            }
+            if (line.contains("Obstacle:")) {
+                obstacle = line.substringAfter("Obstacle: ").trim()
+            }
+        } catch (_: Exception) { }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun send(cmd: String) {
+        val g = gatt ?: run {
+            statusText = "Not connected"
+            return
+        }
+        val ch = txChar ?: run {
+            statusText = "Characteristic not ready"
+            return
+        }
+
+        val data = cmd.toByteArray(StandardCharsets.UTF_8)
+
+        val result = g.writeCharacteristic(
+            ch,
+            data,
+            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+        )
+        statusText = if (result != BluetoothStatusCodes.SUCCESS) {
+            "Write failed: $result"
+        } else {
+            "Sent: $cmd"
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    override fun onDestroy() {
+        super.onDestroy()
+        gatt?.close()
+        gatt = null
+        txChar = null
+    }
+}
+
+@Composable
+fun SimpleControllerScreen(
+    status: String,
+    rpm: String,
+    speed: String,
+    distance: String,
+    frontDistance: String,
+    motion: String,
+    obstacle: String,
+    currentSpeed: Float,
+    onSpeedChange: (Float) -> Unit,
+    onConnect: () -> Unit,
+    onSend: (String) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Top
+    ) {
+        Text(text = status, style = MaterialTheme.typography.titleMedium)
+        Spacer(modifier = Modifier.height(8.dp))
+
+        // Telemetry Dashboard
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color(0xFFF5F5F5), RoundedCornerShape(12.dp))
+                .padding(12.dp)
+        ) {
+            Text("TELEMETRY", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = Color.Gray)
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                TelemetryItem("RPM", rpm)
+                TelemetryItem("Speed", "$speed m/s")
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                TelemetryItem("Distance", "$distance m")
+                TelemetryItem("Front", "$frontDistance cm")
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                TelemetryItem("Motion", motion)
+                TelemetryItem(
+                    "Obstacle",
+                    obstacle,
+                    color = if (obstacle == "YES") Color.Red else Color.Black
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        // Speed Slider
+        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("Speed Control", style = MaterialTheme.typography.bodyMedium)
+                Text("${currentSpeed.toInt()}", fontWeight = FontWeight.Bold)
+            }
+            Slider(
+                value = currentSpeed,
+                onValueChange = onSpeedChange,
+                valueRange = 0f..255f,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Button(onClick = onConnect, modifier = Modifier.fillMaxWidth()) {
+            Text("CONNECT")
+        }
+
+        Spacer(modifier = Modifier.weight(1f))
+
+        // Directional Pad with Diagonals
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Row {
+                TouchButton(label = "↖", cmd = "G", onSend = onSend)
+                Spacer(modifier = Modifier.width(16.dp))
+                TouchButton(label = "↑", cmd = "F", onSend = onSend)
+                Spacer(modifier = Modifier.width(16.dp))
+                TouchButton(label = "↗", cmd = "I", onSend = onSend)
+            }
+            Spacer(modifier = Modifier.height(16.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TouchButton(label = "←", cmd = "L", onSend = onSend)
+                Spacer(modifier = Modifier.width(16.dp))
+                TouchButton(label = "S", cmd = "S", onSend = onSend, releaseSendsStop = false)
+                Spacer(modifier = Modifier.width(16.dp))
+                TouchButton(label = "→", cmd = "R", onSend = onSend)
+            }
+            Spacer(modifier = Modifier.height(16.dp))
+            Row {
+                TouchButton(label = "↙", cmd = "H", onSend = onSend)
+                Spacer(modifier = Modifier.width(16.dp))
+                TouchButton(label = "↓", cmd = "B", onSend = onSend)
+                Spacer(modifier = Modifier.width(16.dp))
+                TouchButton(label = "↘", cmd = "J", onSend = onSend)
+            }
+        }
+        
+        Spacer(modifier = Modifier.height(32.dp))
+    }
+}
+
+@Composable
+fun TelemetryItem(label: String, value: String, color: Color = Color.Black) {
+    Column {
+        Text(label, fontSize = 10.sp, color = Color.Gray)
+        Text(value, fontSize = 16.sp, fontWeight = FontWeight.Medium, color = color)
+    }
+}
+
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+fun TouchButton(
+    label: String,
+    cmd: String,
+    onSend: (String) -> Unit,
+    releaseSendsStop: Boolean = true
+) {
+    Box(
+        modifier = Modifier
+            .size(70.dp)
+            .background(Color(0xFF1976D2), RoundedCornerShape(12.dp))
+            .pointerInteropFilter { event ->
+                when (event.action) {
+                    MotionEvent.ACTION_DOWN -> {
+                        onSend(cmd)
+                        true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        if (releaseSendsStop) onSend("S")
+                        true
+                    }
+                    else -> false
+                }
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            color = Color.White,
+            style = MaterialTheme.typography.headlineMedium
+        )
+    }
+}
